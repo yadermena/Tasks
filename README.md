@@ -125,6 +125,8 @@ Crear un archivo .env dentro de task-list-backend/:
 MONGO_URI=mongodb+srv://USUARIO:CONTRASENA@CLUSTER.mongodb.net/taskdb?retryWrites=true&w=majority  
  PORT=5000  
  NODE_ENV=development  
+JWT_SECRET=
+JWT_EXPIRES_IN=1h
 	VAPID_SUBJECT=mailto:admin@tu-dominio.com
 	VAPID_PUBLIC_KEY=CLAVE_PUBLICA_GENERADA
 	VAPID_PRIVATE_KEY=CLAVE_PRIVADA_GENERADA
@@ -136,6 +138,7 @@ Para MongoDB Atlas:
 4. Copiar la cadena de conexión desde **Connect > Drivers**.  
 5. Sustituir usuario, contraseña y cluster en MONGO_URI.  
 Nunca publicar contraseñas, tokens ni cadenas mongodb+srv reales en Git. El archivo .env debe estar incluido en .gitignore. Si se comparte el repositorio, rotar inmediatamente cualquier credencial que haya quedado expuesta.  
+`JWT_SECRET` es obligatorio y debe ser un secreto aleatorio de al menos 32 caracteres. Genéralo con `openssl rand -base64 48` y configura el resultado en `.env` y en las variables del servicio desplegado. `JWT_EXPIRES_IN` es opcional; por defecto, los tokens vencen en una hora.
 
 Los correos de los usuarios con rol `admin` reciben automáticamente el aviso de nueva tarea. También se pueden agregar destinatarios externos en `ADMIN_NOTIFICATION_EMAILS`, separados por coma, y configurar `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` y `SMTP_FROM`. Para Gmail se debe usar una clave de aplicación, no la contraseña normal.
 
@@ -172,11 +175,10 @@ npm run serve:ssr:task-list-frontend
    
 **8. Flujo de autenticación y permisos**  
 1. El usuario introduce correo y contraseña en el login.  
-2. Express busca el usuario y valida la contraseña con el salt almacenado.  
-3. La respuesta excluye password y salt.  
-4. Angular establece la sesión de trabajo y carga usuarios, empresas o tareas según el rol.  
-5. En las operaciones de API se envían encabezados de contexto como x-user-id, x-user-role y permisos x-user-can-*.  
-***Consideración de seguridad:*** * el código actual implementa autenticación de sesión en el cliente mediante * *localStorage* * y encabezados de contexto. Para un entorno productivo se recomienda incorporar sesiones seguras o JWT validado en el servidor, autorización centralizada, cookies * *HttpOnly* *, protección CSRF, rate limiting y HTTPS.*  
+2. Express valida la contraseña y devuelve `{ token, user }`.
+3. El cliente envía `Authorization: Bearer <token>` en las solicitudes privadas; el backend verifica la firma y expiración, y obtiene del usuario actual su rol y permisos. No se confía en roles o permisos enviados en encabezados por el cliente.
+4. El cliente guarda el token en `localStorage` para restaurar la sesión al recargar; al vencer, debe iniciar sesión nuevamente.
+5. Son públicas únicamente las rutas de login, salud, clave pública de push y tareas compartidas (`/tasks/public/:userId`). El resto de `/api` requiere token; las operaciones de administración requieren rol admin.
 **Permisos base**  
 | | | | |  
 |-|-|-|-|  
@@ -203,7 +205,8 @@ Base local: http://localhost:5000/api
 | | | |  
 |-|-|-|  
 | **Método** | **Endpoint** | **Uso** |   
-| POST | /auth/login | Autenticar usuario |   
+| POST | /auth/login | Autenticar usuario y obtener JWT |
+| GET | /auth/me | Obtener el usuario de la sesión actual |
 | GET | /tasks | Obtener tareas activas o eliminadas según filtro |   
 | GET | /tasks/public/:userId | Obtener tareas públicas de un usuario |   
 | POST | /tasks | Crear tarea |   
@@ -219,6 +222,7 @@ Base local: http://localhost:5000/api
 | POST | /empresas | Crear empresa |   
 | PUT | /empresas/:id | Actualizar empresa |   
 | DELETE | /empresas/:id | Eliminar empresa |   
+Las rutas privadas requieren `Authorization: Bearer <token>`. `POST /auth/login`, `GET /health`, `GET /push/public-key` y `GET /tasks/public/:userId` no requieren token.
    
 Las respuestas de error usan códigos HTTP convencionales como 400, 401, 403, 404, 409 y 500, junto con un campo message.  
 **11. Operación del dashboard**  
@@ -260,7 +264,6 @@ Checklist funcional mínimo:
 **La URL compartida no valida la cuenta:** confirmar que el parámetro loginAs contenga el ObjectId correcto y que el correo usado pertenezca a ese usuario.  
 **El dashboard no actualiza una tarea:** revisar el rol, los permisos individuales y el estado actual; las tareas completadas tienen restricciones para usuarios que no son administradores.  
 **15. Próximas mejoras recomendadas**  
-- Migrar la autenticación de encabezados de confianza del cliente a JWT o sesión segura validada por el backend.  
 - Eliminar cualquier fallback de credenciales de MongoDB en código y exigir MONGO_URI mediante variables de entorno.  
 - Incorporar pruebas de integración para permisos, estados y URLs compartidas.  
 - Centralizar la URL de API mediante configuración de entorno de Angular.  
