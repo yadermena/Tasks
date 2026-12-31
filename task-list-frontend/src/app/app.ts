@@ -3,6 +3,7 @@ import { CommonModule, isPlatformBrowser } from '@angular/common';
 import { SwPush } from '@angular/service-worker';
 import { ActivatedRoute, Router } from '@angular/router';
 import { LoginComponent } from './login/login';
+import { apiFetch, AUTH_EXPIRED_EVENT, clearAuthToken, getAuthToken, setAuthToken } from './auth';
 
 const API_BASE = typeof window !== 'undefined' && window.location.hostname === 'localhost'
   ? 'http://localhost:5000' 
@@ -193,6 +194,7 @@ export class App implements OnDestroy {
   protected readonly completedTasksCount = computed(() => this.tasksForSummary().filter(t => t.status === 'completada').length);
   protected readonly runningTasksCount = computed(() => this.tasksForSummary().filter(t => t.status === 'ejecutando' && !t.isDeleted).length);
   protected readonly accumulatedTasksCount = computed(() => this.tasksForSummary().filter(t => t.status === 'acumulada' && !t.isDeleted).length);
+  protected readonly totalTasksCount = computed(() => this.tasksForSummary().length);
   protected readonly currentFilterStatus = signal<'all' | Task['status'] | 'eliminadas'>('all');
   protected readonly taskForm = signal({
     name: '',
@@ -482,28 +484,17 @@ export class App implements OnDestroy {
       } catch {
         this.backButtonPosition.set(null);
       }
-      // Check for loginAs parameter in URL
       const urlParams = new URLSearchParams(window.location.search);
       const loginAsId = urlParams.get('loginAs');
       
       if (loginAsId) {
         this.sharedLoginUserId.set(loginAsId);
-        // Clear param from URL without refreshing
         const newUrl = window.location.origin + window.location.pathname;
         window.history.replaceState({}, '', newUrl);
-        void this.loadUsers();
-        void this.loadEmpresas();
-      } else {
-        // On initial load, check if a user was "logged in" from a previous session
-        const savedUserId = localStorage.getItem('currentUserId');
-        if (savedUserId) {
-          // If so, load that user's data and tasks.
-          void this.loginById(savedUserId);
-        } else {
-          void this.loadUsers();
-          void this.loadEmpresas();
-        }
+      } else if (getAuthToken()) {
+        void this.restoreSession();
       }
+      window.addEventListener(AUTH_EXPIRED_EVENT, this.handleAuthExpired);
       this.loadCalendarEvents();
       document.addEventListener('click', this.captureNavigationState, true);
       document.addEventListener('click', this.onDocumentClick);
@@ -513,19 +504,36 @@ export class App implements OnDestroy {
         this.notifyExpiredTasks();
       }, 1000);
       this.notificationIntervalId = setInterval(() => void this.loadNotifications(), 30000);
-    } else {
-      void this.loadUsers();
-      void this.loadEmpresas();
     }
   }
 
   ngOnDestroy() {
     if (isPlatformBrowser(this.platformId)) {
+      window.removeEventListener(AUTH_EXPIRED_EVENT, this.handleAuthExpired);
       document.removeEventListener('click', this.captureNavigationState, true);
       document.removeEventListener('click', this.onDocumentClick);
       window.removeEventListener('popstate', this.onMobileBack);
       if (this.timerIntervalId) clearInterval(this.timerIntervalId);
       if (this.notificationIntervalId) clearInterval(this.notificationIntervalId);
+    }
+  }
+
+  private readonly handleAuthExpired = () => this.logout(true);
+
+  private async restoreSession() {
+    try {
+      const response = await apiFetch(`${API_BASE}/api/auth/me`, { cache: 'no-cache' });
+      if (!response.ok) {
+        this.logout();
+        return;
+      }
+      const user: User = await response.json();
+      this.realUser.set(user);
+      this._performLogin(user);
+      void this.loadUsers();
+      void this.loadEmpresas();
+    } catch (error) {
+      this.error.set(String(error));
     }
   }
 
@@ -810,7 +818,6 @@ export class App implements OnDestroy {
   }
 
   private _performLogin(user: User) {
-    localStorage.setItem('currentUserId', user._id);
     this.currentUser.set(user);
     this.navigationHistory.set([]);
     if (!this.mobileBackGuardActive && isPlatformBrowser(this.platformId)) {
@@ -821,7 +828,7 @@ export class App implements OnDestroy {
     void this.loadTasks(); // Load tasks for the newly "logged-in" user
     void this.loadNotifications();
     if (user.role === 'admin') {
-      void this.registerAdminPushSubscription(user);
+      void this.registerAdminPushSubscription();
     }
     if (user.role === 'admin') {
       void this.loadEmpresas();
@@ -833,9 +840,7 @@ export class App implements OnDestroy {
     const user = this.currentUser();
     if (!user || user.role !== 'admin') return;
     try {
-      const response = await fetch(`${API_BASE}/api/notifications`, {
-        headers: { 'x-user-id': user._id }, cache: 'no-cache'
-      });
+      const response = await apiFetch(`${API_BASE}/api/notifications`, { cache: 'no-cache' });
       if (response.ok) this.notifications.set(await response.json());
     } catch {
       // Notification polling must not interrupt the task dashboard.
@@ -845,16 +850,14 @@ export class App implements OnDestroy {
   protected async markNotificationAsRead(notification: AppNotification) {
     const user = this.currentUser();
     if (!user || notification.read) return;
-    await fetch(`${API_BASE}/api/notifications/${notification._id}/read`, {
-      method: 'PUT', headers: { 'x-user-id': user._id }
-    });
+    await apiFetch(`${API_BASE}/api/notifications/${notification._id}/read`, { method: 'PUT' });
     this.notifications.update(current => current.map(item => item._id === notification._id ? { ...item, read: true } : item));
     setTimeout(() => {
       this.notifications.update(current => current.filter(item => item._id !== notification._id));
     }, 15 * 60 * 1000);
   }
 
-  private async registerAdminPushSubscription(user: User) {
+  private async registerAdminPushSubscription() {
     if (!isPlatformBrowser(this.platformId) || !this.swPush.isEnabled || !('Notification' in window)) return;
     try {
       const permission = Notification.permission === 'default'
@@ -862,14 +865,14 @@ export class App implements OnDestroy {
         : Notification.permission;
       if (permission !== 'granted') return;
 
-      const keyResponse = await fetch(`${API_BASE}/api/push/public-key`);
+      const keyResponse = await apiFetch(`${API_BASE}/api/push/public-key`);
       if (!keyResponse.ok) return;
       const { publicKey } = await keyResponse.json();
       await navigator.serviceWorker.ready;
       const subscription = await this.swPush.requestSubscription({ serverPublicKey: publicKey });
-      await fetch(`${API_BASE}/api/push/subscribe`, {
+      await apiFetch(`${API_BASE}/api/push/subscribe`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-user-id': user._id },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(subscription)
       });
     } catch (error) {
@@ -891,43 +894,12 @@ export class App implements OnDestroy {
     this.isProfileMenuOpen.set(false);
   }
 
-  protected async loginById(userId: string) {
-    this.loading.set(true);
-    try {
-      // A better implementation would have a `/api/users/:id` endpoint.
-      // For now, we load all users and find the one we need.
-      const res = await fetch(`${API_BASE}/api/users`, { cache: 'no-cache' });
-      if (!res.ok) throw new Error('Could not load users to find session user.');
-      const allUsers: User[] = await res.json();
-      const user = allUsers.find(u => u._id === userId);
-      if (user) {
-        this.realUser.set(user); // This is the "real" user session
-        this._performLogin(user); // Directly perform login, bypassing password check for session restoration
-        // Always set all users in the sidebar, regardless of role
-        this.users.set(allUsers);
-        // If the user is an admin, set their default view to tasks.
-        // This is only for the initial load, subsequent admin navigation is handled by setAdminView.
-        if (user.role === 'admin') {
-          this.adminView.set('tasks'); 
-        }
-      } else {
-        this.logout(); // User not found, so log out.
-      }
-    } catch (err) {
-      this.error.set(String(err));
-      this.logout();
-    } finally {
-      this.loading.set(false);
-    }
-  }
-
-  protected logout() {
+  protected logout(force = false) {
     const realUser = this.realUser();
-    const currentUser = this.currentUser(); // cache it before it's set to null
 
     // If we are impersonating (current user is not the real user),
     // then "logout" means going back to the real user's view.
-    if (realUser && realUser._id !== this.currentUser()?._id) {
+    if (!force && realUser && realUser._id !== this.currentUser()?._id) {
         this._performLogin(realUser);
         this.adminView.set('users');
         // When an admin returns to their panel, they should see all users.
@@ -936,7 +908,7 @@ export class App implements OnDestroy {
     }
 
     // Otherwise, perform a full logout.
-    localStorage.removeItem('currentUserId');
+    clearAuthToken();
     this.currentUser.set(null);
     this.realUser.set(null); // Clear real user on full logout
     this.tasks.set([]);
@@ -945,8 +917,6 @@ export class App implements OnDestroy {
     this.navigationHistory.set([]);
     this.selectedEmpresa.set(null);
     this.isSidebarOpen.set(false);
-    // After full logout, always load all users for the login screen.
-    void this.loadUsers();
   }
 
   protected async loadUsers() {
@@ -954,7 +924,7 @@ export class App implements OnDestroy {
     this.error.set(null);
 
     try {
-      const response = await fetch(`${API_BASE}/api/users`, { cache: 'no-cache' });
+      const response = await apiFetch(`${API_BASE}/api/users`, { cache: 'no-cache' });
       if (!response.ok) {
         throw new Error('No se pudieron cargar los usuarios');
       }
@@ -982,12 +952,10 @@ export class App implements OnDestroy {
     try {
       const method = this.editingId() ? 'PUT' : 'POST';
       const url = this.editingId() ? `${API_BASE}/api/users/${this.editingId()}` : `${API_BASE}/api/users`;
-      const currentUser = this.currentUser();
-      const response = await fetch(url, {
+      const response = await apiFetch(url, {
         method,
         headers: {
-          'Content-Type': 'application/json',
-          ...(currentUser ? { 'x-user-id': currentUser._id, 'x-user-role': currentUser.role } : {})
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({ name: name.trim(), email: email.trim(), role, password, companyIds })
       });
@@ -1187,7 +1155,7 @@ export class App implements OnDestroy {
       return;
     }
     try {
-      const response = await fetch(`${API_BASE}/api/users/${user._id}`, { method: 'DELETE' });
+      const response = await apiFetch(`${API_BASE}/api/users/${user._id}`, { method: 'DELETE' });
       if (!response.ok) {
         let errorMessage = 'No se pudo eliminar el usuario';
         try {
@@ -1252,7 +1220,7 @@ export class App implements OnDestroy {
     this.loading.set(true);
     this.error.set(null);
     try {
-      const response = await fetch(`${API_BASE}/api/empresas`, { cache: 'no-cache' });
+      const response = await apiFetch(`${API_BASE}/api/empresas`, { cache: 'no-cache' });
       if (!response.ok) {
         throw new Error('No se pudieron cargar las empresas');
       }
@@ -1274,7 +1242,7 @@ export class App implements OnDestroy {
     try {
       const method = this.editingEmpresaId() ? 'PUT' : 'POST';
       const url = this.editingEmpresaId() ? `${API_BASE}/api/empresas/${this.editingEmpresaId()}` : `${API_BASE}/api/empresas`;
-      const response = await fetch(url, {
+      const response = await apiFetch(url, {
         method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: name.trim(), rubro: rubro.trim() })
@@ -1336,7 +1304,7 @@ export class App implements OnDestroy {
       return;
     }
     try {
-      const response = await fetch(`${API_BASE}/api/empresas/${empresa._id}`, { method: 'DELETE' });
+      const response = await apiFetch(`${API_BASE}/api/empresas/${empresa._id}`, { method: 'DELETE' });
       if (!response.ok) {
         throw new Error('No se pudo eliminar la empresa');
       }
@@ -1417,19 +1385,12 @@ export class App implements OnDestroy {
     this.taskLoading.set(true);
     this.error.set(null);
     try {
-      const headers: HeadersInit = { 'x-user-id': user._id };
-      // Si el usuario es admin, enviamos su rol para que el backend
-      // nos devuelva todas las tareas.
-      if (user.role === 'admin') {
-        headers['x-user-role'] = 'admin';
-      }
-
       let url = `${API_BASE}/api/tasks`;
       if (user.role === 'admin') {
         url += '?includeDeleted=true';
       }
 
-      const response = await fetch(url, { headers, cache: 'no-cache' });
+      const response = await apiFetch(url, { cache: 'no-cache' });
       if (!response.ok) {
         throw new Error('No se pudieron cargar las tareas del usuario.');
       }
@@ -1496,19 +1457,9 @@ export class App implements OnDestroy {
     }
 
     try {
-      const headers: HeadersInit = {
-        'Content-Type': 'application/json',
-        'x-user-id': user._id,
-        'x-user-role': user.role,
-      };
-
-      if (user.canEditTask) {
-        headers['x-user-can-edit-task'] = 'true';
-      }
-
-      const response = await fetch(url, {
+      const response = await apiFetch(url, {
         method,
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
       });
 
@@ -1672,22 +1623,9 @@ export class App implements OnDestroy {
       }
     }
     try {
-      const headers: HeadersInit = {
-        'Content-Type': 'application/json',
-        'x-user-id': user._id,
-      };
-      if (user.role === 'admin') {
-        headers['x-user-role'] = 'admin';
-      }
-      if (user.canEditTask) {
-        headers['x-user-can-edit-task'] = 'true';
-      }
-      if (user.canSetExecuting) headers['x-user-can-set-executing'] = 'true';
-      if (user.canSetCompleted) headers['x-user-can-set-completed'] = 'true';
-
-      const response = await fetch(`${API_BASE}/api/tasks/${task._id}/status`, {
+      const response = await apiFetch(`${API_BASE}/api/tasks/${task._id}/status`, {
         method: 'PUT',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status })
       });
 
@@ -1724,15 +1662,7 @@ export class App implements OnDestroy {
     }
 
     try {
-      const headers: HeadersInit = { 'x-user-id': user._id };
-      if (user.role === 'admin') {
-        headers['x-user-role'] = 'admin';
-    }
-    if (user.canDelete) {
-      headers['x-user-can-delete'] = 'true';
-      }
-
-      const response = await fetch(`${API_BASE}/api/tasks/${taskToDelete._id}`, { method: 'DELETE', headers });
+    const response = await apiFetch(`${API_BASE}/api/tasks/${taskToDelete._id}`, { method: 'DELETE' });
       if (!response.ok) {
         let errorMessage = 'No se pudo eliminar la tarea';
         try {
@@ -1764,16 +1694,9 @@ export class App implements OnDestroy {
         return;
       }
 
-      const headers: HeadersInit = {
-        'x-user-id': user._id,
-        'x-user-role': user.role,
-        'Content-Type': 'application/json', // Aseguramos que el servidor sepa que esperamos JSON
-      };
-      if (user.canRestoreTask) headers['x-user-can-restore'] = 'true';
-
-      const response = await fetch(`${API_BASE}/api/tasks/${taskToRestore._id}/restore`, {
+      const response = await apiFetch(`${API_BASE}/api/tasks/${taskToRestore._id}/restore`, {
         method: 'POST',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}), // Enviamos un cuerpo JSON vacío para compatibilidad
       });
 
@@ -1812,13 +1735,9 @@ export class App implements OnDestroy {
   protected async toggleDeletePermission(user: User) {
     const canDelete = !user.canDelete;
     try {
-      const response = await fetch(`${API_BASE}/api/users/${user._id}`, {
+      const response = await apiFetch(`${API_BASE}/api/users/${user._id}`, {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': this.currentUser()?._id ?? '',
-          'x-user-role': this.currentUser()?.role ?? ''
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ canDelete })
       });
 
@@ -1849,13 +1768,9 @@ export class App implements OnDestroy {
   protected async toggleProfileEditPermission(user: User) {
     const canEditProfile = !user.canEditProfile;
     try {
-      const response = await fetch(`${API_BASE}/api/users/${user._id}`, {
+      const response = await apiFetch(`${API_BASE}/api/users/${user._id}`, {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': this.currentUser()?._id ?? '',
-          'x-user-role': this.currentUser()?.role ?? ''
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ canEditProfile })
       });
 
@@ -1884,13 +1799,9 @@ export class App implements OnDestroy {
   protected async toggleTaskEditPermission(user: User) {
     const canEditTask = !user.canEditTask;
     try {
-      const response = await fetch(`${API_BASE}/api/users/${user._id}`, {
+      const response = await apiFetch(`${API_BASE}/api/users/${user._id}`, {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': this.currentUser()?._id ?? '',
-          'x-user-role': this.currentUser()?.role ?? ''
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ canEditTask })
       });
 
@@ -1919,13 +1830,9 @@ export class App implements OnDestroy {
   protected async toggleTaskPermission(user: User, permission: 'canSetExecuting' | 'canSetCompleted' | 'canRestoreTask') {
     const value = !user[permission];
     try {
-      const response = await fetch(`${API_BASE}/api/users/${user._id}`, {
+      const response = await apiFetch(`${API_BASE}/api/users/${user._id}`, {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': this.currentUser()?._id ?? '',
-          'x-user-role': this.currentUser()?.role ?? ''
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ [permission]: value })
       });
 
@@ -1976,7 +1883,8 @@ export class App implements OnDestroy {
         throw new Error(errorMessage);
       }
 
-      const loggedInUser = await response.json();
+      const result: { token: string; user: User } = await response.json();
+      const loggedInUser = result.user;
 
       // The `user` from `loginModalUser()` has the company info populated.
       // A non-admin user must have a company to log in. This can either be
@@ -1986,6 +1894,7 @@ export class App implements OnDestroy {
         return; // Don't proceed
       }
 
+      setAuthToken(result.token);
       this.realUser.set(loggedInUser);
       this._performLogin(loggedInUser);
       this.closeLoginModal();

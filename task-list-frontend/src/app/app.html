@@ -257,14 +257,21 @@
         <h4>Eliminadas</h4>
         <p>{{ deletedTasksCount() }}</p>
       </button>
-      <button type="button" class="summary-card show-all" [class.active]="currentFilterStatus() === 'all'" (click)="setFilterStatus('all')">
+      <button
+        type="button"
+        class="summary-card show-all"
+        [class.active]="currentFilterStatus() === 'all'"
+        [attr.aria-label]="'Mostrar todas las tareas. Total: ' + totalTasksCount()"
+        (click)="setFilterStatus('all')"
+      >
         <svg class="summary-card-icon" viewBox="0 0 64 64" aria-hidden="true">
           <rect x="14" y="14" width="14" height="14" rx="2" stroke="currentColor" stroke-width="3" />
           <rect x="36" y="14" width="14" height="14" rx="2" stroke="currentColor" stroke-width="3" />
           <rect x="14" y="36" width="14" height="14" rx="2" stroke="currentColor" stroke-width="3" />
           <rect x="36" y="36" width="14" height="14" rx="2" stroke="currentColor" stroke-width="3" />
         </svg>
-        <h4>Mostrar Todo</h4>
+        <h4>Todas</h4>
+        <p>{{ totalTasksCount() }}</p>
       </button>
       <button
         type="button"

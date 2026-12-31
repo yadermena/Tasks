@@ -1,5 +1,6 @@
 import { Component, input, output, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { setAuthToken } from '../auth';
 
 const API_BASE = typeof window !== 'undefined' && window.location.hostname === 'localhost'
   ? 'http://localhost:5000'
@@ -77,10 +78,12 @@ export class LoginComponent {
         throw new Error(errorMessage);
       }
 
-      const user: User = await response.json();
+      const result: { token: string; user: User } = await response.json();
+      const user = result.user;
       if (this.expectedUserId() && user._id !== this.expectedUserId()) {
         throw new Error('Esta URL corresponde a otro usuario. Inicia sesión con la cuenta indicada.');
       }
+      setAuthToken(result.token);
       this.loginSuccess.emit(user);
     } catch (err) {
       this.error.set(String(err).replace('Error: ', ''));

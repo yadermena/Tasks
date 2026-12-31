@@ -402,6 +402,12 @@
   box-shadow: 0 10px 18px rgba(75, 57, 42, 0.16);
 }
 
+.task-dashboard .user-form-placeholder button {
+  background: transparent;
+  color: var(--text-main);
+  box-shadow: none;
+}
+
 .user-form {
   margin-bottom: 1rem;
 }
@@ -1448,11 +1454,6 @@ button:hover {
   font-weight: 700;
   color: #23272d;
   line-height: 1;
-}
-
-.summary-card.show-all {
-  background-color: transparent;
-  border-color: transparent;
 }
 
 .deleted-task {
