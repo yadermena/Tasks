@@ -21,6 +21,28 @@ export interface User {
   createdAt: string;
 }
 
+interface LoginResponse {
+  token: string;
+  user: User;
+}
+
+function isLoginResponse(value: unknown): value is LoginResponse {
+  if (!value || typeof value !== 'object' || !('token' in value) || !('user' in value)) return false;
+  const user = value.user;
+  return typeof value.token === 'string'
+    && value.token.length > 0
+    && typeof user === 'object'
+    && user !== null
+    && '_id' in user
+    && typeof user._id === 'string'
+    && 'name' in user
+    && typeof user.name === 'string'
+    && 'email' in user
+    && typeof user.email === 'string'
+    && 'role' in user
+    && (user.role === 'admin' || user.role === 'editor' || user.role === 'viewer');
+}
+
 @Component({
   selector: 'app-login',
   standalone: true,
@@ -78,7 +100,10 @@ export class LoginComponent {
         throw new Error(errorMessage);
       }
 
-      const result: { token: string; user: User } = await response.json();
+      const result: unknown = await response.json();
+      if (!isLoginResponse(result)) {
+        throw new Error('El servidor conectado no entrega JWT. Despliega la versión actual del backend y configura JWT_SECRET.');
+      }
       const user = result.user;
       if (this.expectedUserId() && user._id !== this.expectedUserId()) {
         throw new Error('Esta URL corresponde a otro usuario. Inicia sesión con la cuenta indicada.');
