@@ -12,6 +12,7 @@ const cors = require('cors');
 const crypto = require('crypto');
 const webpush = require('web-push');
 const nodemailer = require('nodemailer');
+const { createAccessToken, createAuthMiddleware, requireAdmin } = require('./auth');
 
 const app = express();
 
@@ -19,6 +20,13 @@ app.use(cors());
 app.use(express.json());
 
 const MONGO_URI = process.env.MONGO_URI;
+const JWT_SECRET = process.env.JWT_SECRET;
+const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '1h';
+
+if (!JWT_SECRET || JWT_SECRET.length < 32) {
+  console.error('JWT_SECRET es obligatorio y debe tener al menos 32 caracteres.');
+  process.exit(1);
+}
 
 if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY && process.env.VAPID_SUBJECT) {
   webpush.setVapidDetails(process.env.VAPID_SUBJECT, process.env.VAPID_PUBLIC_KEY, process.env.VAPID_PRIVATE_KEY);
@@ -66,6 +74,8 @@ function hashPassword(password, salt) {
   return crypto.pbkdf2Sync(password, salt, 1000, 64, 'sha512').toString('hex');
 }
 
+app.use('/api', createAuthMiddleware(User, JWT_SECRET));
+
 async function seedRoles() {
   try {
     const roles = [
@@ -105,9 +115,8 @@ app.get('/api/push/public-key', (req, res) => {
 
 app.post('/api/push/subscribe', async (req, res) => {
   try {
-    const userId = req.headers['x-user-id'];
+    const userId = req.authUser._id;
     const subscription = req.body;
-    if (!userId) return res.status(401).json({ message: 'No se proporcionó el ID de usuario' });
     if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
       return res.status(400).json({ message: 'Suscripción push inválida' });
     }
@@ -172,8 +181,7 @@ async function notifyAdminsAboutNewTask(task) {
 
 app.get('/api/notifications', async (req, res) => {
   try {
-    const userId = req.headers['x-user-id'];
-    if (!userId) return res.status(401).json({ message: 'No se proporcionó el ID de usuario' });
+    const userId = req.authUser._id;
     await Notification.deleteMany({
       userId,
       read: true,
@@ -191,7 +199,7 @@ app.get('/api/notifications', async (req, res) => {
 app.put('/api/notifications/:id/read', async (req, res) => {
   try {
     const notification = await Notification.findOneAndUpdate(
-      { _id: req.params.id, userId: req.headers['x-user-id'] },
+      { _id: req.params.id, userId: req.authUser._id },
       { read: true, readAt: new Date() },
       { new: true }
     );
@@ -231,11 +239,8 @@ app.get('/api/tasks/public/:userId', async (req, res) => {
 // 1. Obtener solo tareas activas (que no hayan sido anuladas/eliminadas)
 app.get('/api/tasks', async (req, res) => {
   try {
-    const userId = req.headers['x-user-id'];
-    const userRole = req.headers['x-user-role'];
-    if (!userId) {
-      return res.status(401).json({ message: 'No se proporcionó el ID de usuario' });
-    }
+    const userId = req.authUser._id;
+    const userRole = req.authUser.role;
 
     // Si el rol es admin, no filtramos por usuario para obtener todas las tareas.
     const baseFilter = userRole === 'admin' ? {} : { userId: userId };
@@ -254,11 +259,8 @@ app.get('/api/tasks', async (req, res) => {
 // 2. Crear nueva tarea
 app.post('/api/tasks', async (req, res) => {
   try {
-    const requestorId = req.headers['x-user-id'];
-    const requestorRole = req.headers['x-user-role'];
-    if (!requestorId) {
-      return res.status(401).json({ message: 'No se proporcionó el ID de usuario' });
-    }
+    const requestorId = req.authUser._id;
+    const requestorRole = req.authUser.role;
 
     const { name, status, userId: assignedUserId, timerMinutes } = req.body;
     if (!name || !name.trim()) {
@@ -305,9 +307,8 @@ app.post('/api/tasks', async (req, res) => {
 // 3. Actualizar estado o realizar eliminación lógica (eliminado)
 app.put('/api/tasks/:id/status', async (req, res) => {
   try {
-    const userId = req.headers['x-user-id'];
-    const userRole = req.headers['x-user-role'];
-    const userCanEdit = req.headers['x-user-can-edit-task'] === 'true';
+    const user = req.authUser;
+    const userRole = user.role;
     const { status } = req.body;
 
     const task = await Task.findById(req.params.id);
@@ -315,8 +316,12 @@ app.put('/api/tasks/:id/status', async (req, res) => {
       return res.status(404).json({ message: 'Tarea no encontrada' });
     }
 
+    if (userRole !== 'admin' && task.userId.toString() !== user._id.toString()) {
+      return res.status(403).json({ message: 'No tiene permiso para modificar esta tarea.' });
+    }
+
     if (userRole !== 'admin') {
-      if (!userCanEdit) {
+      if (!user.canEditTask) {
         return res.status(403).json({ message: 'No tiene permiso para editar el estado de la tarea.' });
       }
     }
@@ -325,10 +330,10 @@ app.put('/api/tasks/:id/status', async (req, res) => {
       return res.status(403).json({ message: 'Las tareas completadas no se pueden modificar.' });
     }
 
-    if (userRole !== 'admin' && status === 'ejecutando' && req.headers['x-user-can-set-executing'] !== 'true') {
+    if (userRole !== 'admin' && status === 'ejecutando' && !user.canSetExecuting) {
       return res.status(403).json({ message: 'No tiene permiso para cambiar la tarea a ejecución.' });
     }
-    if (userRole !== 'admin' && status === 'completada' && req.headers['x-user-can-set-completed'] !== 'true') {
+    if (userRole !== 'admin' && status === 'completada' && !user.canSetCompleted) {
       return res.status(403).json({ message: 'No tiene permiso para completar la tarea.' });
     }
 
@@ -365,18 +370,22 @@ app.put('/api/tasks/:id/status', async (req, res) => {
 // 3.5. Actualizar tarea (nombre o estado)
 app.put('/api/tasks/:id', async (req, res) => {
   try {
-    const userRole = req.headers['x-user-role'];
-    const userCanEdit = req.headers['x-user-can-edit-task'] === 'true';
+    const user = req.authUser;
+    const userRole = user.role;
     const { name, status, userId: assignedUserId, timerMinutes } = req.body;
 
     // Only admins or users with canEditTask permission can edit tasks
-    if (userRole !== 'admin' && !userCanEdit) {
+    if (userRole !== 'admin' && !user.canEditTask) {
       return res.status(403).json({ message: 'No tiene permiso para editar tareas.' });
     }
 
     const task = await Task.findById(req.params.id);
     if (!task) {
       return res.status(404).json({ message: 'Tarea no encontrada' });
+    }
+
+    if (userRole !== 'admin' && task.userId.toString() !== user._id.toString()) {
+      return res.status(403).json({ message: 'No tiene permiso para modificar esta tarea.' });
     }
 
     if (task.status === 'completada' && userRole !== 'admin') {
@@ -428,11 +437,15 @@ app.put('/api/tasks/:id', async (req, res) => {
 // 4. Eliminar lógicamente una tarea completada
 app.delete('/api/tasks/:id', async (req, res) => {
   try {
-    const userRole = req.headers['x-user-role'];
-    const userCanDelete = req.headers['x-user-can-delete'] === 'true';
+    const user = req.authUser;
+    const userRole = user.role;
     const existingTask = await Task.findById(req.params.id);
     if (!existingTask) {
       return res.status(404).json({ message: 'Tarea no encontrada' });
+    }
+
+    if (userRole !== 'admin' && existingTask.userId.toString() !== user._id.toString()) {
+      return res.status(403).json({ message: 'No tiene permiso para eliminar esta tarea.' });
     }
 
     if (existingTask.isDeleted) {
@@ -440,7 +453,7 @@ app.delete('/api/tasks/:id', async (req, res) => {
     }
 
     // Only admins or users with the specific permission can delete tasks.
-    if (userRole !== 'admin' && !userCanDelete) {
+    if (userRole !== 'admin' && !user.canDelete) {
       return res.status(403).json({ message: 'No tiene permiso para eliminar esta tarea.' });
     }
 
@@ -461,15 +474,22 @@ app.delete('/api/tasks/:id', async (req, res) => {
 // 4.5. Restaurar una tarea eliminada (solo admin)
 app.post('/api/tasks/:id/restore', async (req, res) => {
   try {
-    const userRole = req.headers['x-user-role'];
-    const userCanRestore = req.headers['x-user-can-restore'] === 'true';
-    if (userRole !== 'admin' && !userCanRestore) {
+    const user = req.authUser;
+    const userRole = user.role;
+    if (userRole !== 'admin' && !user.canRestoreTask) {
       return res.status(403).json({ message: 'No tiene permiso para restaurar tareas.' });
     }
 
     // Validar que el ID sea un ObjectId válido de Mongoose
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ message: 'ID de tarea inválido.' });
+    }
+
+    if (userRole !== 'admin') {
+      const task = await Task.findById(req.params.id).select('userId');
+      if (!task || task.userId.toString() !== user._id.toString()) {
+        return res.status(403).json({ message: 'No tiene permiso para restaurar esta tarea.' });
+      }
     }
 
     const updatedTask = await Task.findByIdAndUpdate(
@@ -498,7 +518,10 @@ app.post('/api/tasks/:id/restore', async (req, res) => {
 // 5. Obtener usuarios
 app.get('/api/users', async (req, res) => {
   try {
-    const users = await User.find().populate('companies', 'name').sort({ createdAt: -1 });
+    const users = await User.find()
+      .select('-password -salt -pushSubscriptions')
+      .populate('companies', 'name')
+      .sort({ createdAt: -1 });
     res.json(users);
   } catch (error) {
     console.error('Error al obtener los usuarios:', error);
@@ -508,7 +531,7 @@ app.get('/api/users', async (req, res) => {
 });
 
 // 6. Crear usuario
-app.post('/api/users', async (req, res) => {
+app.post('/api/users', requireAdmin, async (req, res) => {
   try {
     const { name, email, role, password, companyIds } = req.body;
 
@@ -546,7 +569,7 @@ app.post('/api/users', async (req, res) => {
     const createdUser = await user.save();
     const populatedUser = await User.findById(createdUser._id)
       .populate('companies', 'name')
-      .select('-password -salt');
+      .select('-password -salt -pushSubscriptions');
 
     res.status(201).json(populatedUser);
   } catch (error) {
@@ -572,13 +595,27 @@ app.put('/api/users/:id', async (req, res) => {
       return res.status(404).json({ message: 'Usuario no encontrado' });
     }
 
-    const requestorId = req.headers['x-user-id'];
-    const requestorRole = req.headers['x-user-role'];
+    const requestor = req.authUser;
+    const requestorId = requestor._id.toString();
+    const requestorRole = requestor.role;
     const permissionFields = { canDelete, canEditProfile, canEditTask, canSetExecuting, canSetCompleted, canRestoreTask };
-    if (Object.values(permissionFields).some(value => value !== undefined) && requestorRole !== 'admin') {
+    const isAdmin = requestorRole === 'admin';
+    const isSelf = requestorId === req.params.id;
+    if (!isAdmin && !isSelf) {
+      return res.status(403).json({ message: 'Solo puede editar su propio perfil.' });
+    }
+    if (!isAdmin && Object.values(permissionFields).some(value => value !== undefined)) {
       return res.status(403).json({ message: 'Solo los administradores pueden administrar permisos.' });
     }
-    if (requestorId === req.params.id && currentUser.role !== 'admin' && !currentUser.canEditProfile) {
+    if (!isAdmin && role !== undefined && role !== currentUser.role) {
+      return res.status(403).json({ message: 'Solo los administradores pueden cambiar roles.' });
+    }
+    if (!isAdmin && companyIds !== undefined
+      && (!Array.isArray(companyIds)
+        || JSON.stringify([...companyIds].sort()) !== JSON.stringify(currentUser.companies.map(company => company.toString()).sort()))) {
+      return res.status(403).json({ message: 'Solo los administradores pueden cambiar las empresas asignadas.' });
+    }
+    if (!isAdmin && !currentUser.canEditProfile) {
       return res.status(403).json({ message: 'No tiene permiso para editar su perfil.' });
     }
 
@@ -587,7 +624,7 @@ app.put('/api/users/:id', async (req, res) => {
     if (email !== undefined) updateData.email = email.trim();
 
     // Handle role change and associated permissions
-    if (role !== undefined) {
+    if (role !== undefined && isAdmin) {
       // If the role is actually changing
       if (currentUser.role !== role) {
         // Validation: Prevent changing an admin's role if it would leave 2 or fewer admins
@@ -624,7 +661,7 @@ app.put('/api/users/:id', async (req, res) => {
       updateData.salt = generateSalt();
       updateData.password = hashPassword(password, updateData.salt);
     }
-    if (req.body.hasOwnProperty('companyIds')) {
+    if (isAdmin && req.body.hasOwnProperty('companyIds')) {
       // Se asegura que no haya IDs de empresa duplicados para el mismo usuario.
       const companyIds = req.body.companyIds || [];
       updateData.companies = [...new Set(companyIds)];
@@ -640,7 +677,7 @@ app.put('/api/users/:id', async (req, res) => {
       runValidators: true
     })
       .populate('companies', 'name')
-      .select('-password -salt'); // Do not return password or salt
+      .select('-password -salt -pushSubscriptions');
 
     if (!updatedUser) {
       return res.status(404).json({ message: 'Usuario no encontrado' });
@@ -658,7 +695,7 @@ app.put('/api/users/:id', async (req, res) => {
 });
 
 // 8. Eliminar usuario
-app.delete('/api/users/:id', async (req, res) => {
+app.delete('/api/users/:id', requireAdmin, async (req, res) => {
   try {
     const userToDelete = await User.findById(req.params.id);
     if (!userToDelete) {
@@ -710,11 +747,18 @@ app.post('/api/auth/login', async (req, res) => {
     const userObject = user.toObject();
     delete userObject.password;
     delete userObject.salt;
-    res.json(userObject);
+    delete userObject.pushSubscriptions;
+
+    const token = createAccessToken(user._id.toString(), JWT_SECRET, JWT_EXPIRES_IN);
+    res.json({ token, user: userObject });
   } catch (error) {
     console.error('Error during login:', error);
     res.status(500).json({ message: 'Error en el servidor durante el inicio de sesión' });
   }
+});
+
+app.get('/api/auth/me', (req, res) => {
+  res.json(req.authUser);
 });
 
 // --- RUTAS DE EMPRESAS ---
@@ -753,7 +797,7 @@ app.get('/api/empresas', async (req, res) => {
 });
 
 // Crear empresa
-app.post('/api/empresas', async (req, res) => {
+app.post('/api/empresas', requireAdmin, async (req, res) => {
   try {
     const { name, rubro } = req.body;
     if (!name || !name.trim() || !rubro || !rubro.trim()) {
@@ -775,7 +819,7 @@ app.post('/api/empresas', async (req, res) => {
 });
 
 // Actualizar empresa
-app.put('/api/empresas/:id', async (req, res) => {
+app.put('/api/empresas/:id', requireAdmin, async (req, res) => {
   try {
     const { name, rubro } = req.body;
     if (!name || !name.trim() || !rubro || !rubro.trim()) {
@@ -806,7 +850,7 @@ app.put('/api/empresas/:id', async (req, res) => {
 });
 
 // Eliminar empresa
-app.delete('/api/empresas/:id', async (req, res) => {
+app.delete('/api/empresas/:id', requireAdmin, async (req, res) => {
   try {
     const deletedEmpresa = await Empresa.findByIdAndDelete(req.params.id);
     if (!deletedEmpresa) {
