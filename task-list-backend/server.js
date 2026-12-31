@@ -201,7 +201,7 @@ app.put('/api/notifications/:id/read', async (req, res) => {
     const notification = await Notification.findOneAndUpdate(
       { _id: req.params.id, userId: req.authUser._id },
       { read: true, readAt: new Date() },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (!notification) return res.status(404).json({ message: 'Notificación no encontrada' });
     res.json(notification);
@@ -352,7 +352,7 @@ app.put('/api/tasks/:id/status', async (req, res) => {
     const updatedTask = await Task.findByIdAndUpdate(
       req.params.id,
       updateData,
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     ).populate('userId', 'name');
 
     if (!updatedTask) {
@@ -419,7 +419,7 @@ app.put('/api/tasks/:id', async (req, res) => {
     const updatedTask = await Task.findByIdAndUpdate(
       req.params.id,
       updateData,
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     ).populate('userId', 'name');
 
     if (!updatedTask) {
@@ -460,7 +460,7 @@ app.delete('/api/tasks/:id', async (req, res) => {
     const updatedTask = await Task.findByIdAndUpdate(
       req.params.id,
       { isDeleted: true },
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     ).populate('userId', 'name');
 
     res.json(updatedTask);
@@ -500,7 +500,7 @@ app.post('/api/tasks/:id/restore', async (req, res) => {
         completed: false,
         completedAt: null
       },
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     ).populate('userId', 'name');
 
     if (!updatedTask) {
@@ -673,7 +673,7 @@ app.put('/api/users/:id', async (req, res) => {
     }
 
     const updatedUser = await User.findByIdAndUpdate(req.params.id, updateData, {
-      new: true,
+      returnDocument: 'after',
       runValidators: true
     })
       .populate('companies', 'name')
@@ -830,7 +830,7 @@ app.put('/api/empresas/:id', requireAdmin, async (req, res) => {
     const updatedEmpresa = await Empresa.findByIdAndUpdate(
       req.params.id,
       updateData,
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     );
     if (!updatedEmpresa) {
       return res.status(404).json({ message: 'Empresa no encontrada' });

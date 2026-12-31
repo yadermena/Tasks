@@ -23,6 +23,7 @@ async function startServer(t, users = {}) {
   const app = express();
   app.use('/api', createAuthMiddleware(User, SECRET));
   app.get('/api/health', (_req, res) => res.json({ status: 'ok' }));
+  app.post('/api/auth/login', (_req, res) => res.status(400).json({ message: 'Email y clave son requeridos' }));
   app.get('/api/tasks/public/:userId', (_req, res) => res.json({ public: true }));
   app.get('/api/private', (req, res) => res.json({ userId: req.authUser._id }));
   app.get('/api/admin', requireAdmin, (_req, res) => res.json({ admin: true }));
@@ -86,4 +87,10 @@ test('health and shared public task routes do not require a token', async t => {
   const baseUrl = await startServer(t);
   assert.equal((await fetch(`${baseUrl}/health`)).status, 200);
   assert.equal((await fetch(`${baseUrl}/tasks/public/sample-user`)).status, 200);
+  const login = await fetch(`${baseUrl}/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+  assert.equal(login.status, 400);
 });
