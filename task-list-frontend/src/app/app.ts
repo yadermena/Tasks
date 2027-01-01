@@ -180,6 +180,8 @@ export class App implements OnDestroy {
   protected readonly taskUserSearch = signal('');
   protected readonly isTaskListNumbered = signal(false);
   protected readonly taskListOrder = signal<'asc' | 'desc'>('asc');
+  protected readonly taskStatuses: readonly Task['status'][] = ['ejecutando', 'completada', 'acumulada'];
+  protected readonly openTaskStatusMenuId = signal<string | null>(null);
   protected readonly showBackButton = signal(true);
   protected readonly backButtonPosition = signal<{ left: number; top: number } | null>(null);
   private backButtonDragStart: { pointerId: number; pointerX: number; pointerY: number; left: number; top: number } | null = null;
@@ -579,7 +581,7 @@ export class App implements OnDestroy {
 
   private readonly onDocumentClick = (event: MouseEvent) => {
     const target = event.target as HTMLElement;
-    if (this.isNotificationMenuOpen() && !target.closest('.notification-button')) {
+    if (this.isNotificationMenuOpen() && !target.closest('.notification-menu-container')) {
       this.isNotificationMenuOpen.set(false);
     }
     if (this.isProfileMenuOpen() && !target.closest('.profile-avatar')) {
@@ -599,6 +601,9 @@ export class App implements OnDestroy {
     }
     if (this.isUsersDropdownOpen() && !target.closest('.users-name-picker')) {
       this.isUsersDropdownOpen.set(false);
+    }
+    if (this.openTaskStatusMenuId() && !target.closest('.task-status-control')) {
+      this.openTaskStatusMenuId.set(null);
     }
   };
 
@@ -1728,6 +1733,7 @@ export class App implements OnDestroy {
         return;
       }
     }
+
     try {
       const response = await apiFetch(`${API_BASE}/api/tasks/${task._id}/status`, {
         method: 'PUT',
@@ -1752,6 +1758,15 @@ export class App implements OnDestroy {
     } catch (err) {
       this.error.set(String(err));
     }
+  }
+
+  protected toggleTaskStatusMenu(taskId: string) {
+    this.openTaskStatusMenuId.update(openTaskId => openTaskId === taskId ? null : taskId);
+  }
+
+  protected selectTaskStatus(task: Task, status: Task['status']) {
+    this.openTaskStatusMenuId.set(null);
+    void this.updateTaskStatus(task, status);
   }
 
   protected async deleteTask(taskToDelete: Task) {
