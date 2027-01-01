@@ -58,4 +58,29 @@ function requireAdmin(req, res, next) {
   next();
 }
 
-module.exports = { createAccessToken, createAuthMiddleware, requireAdmin };
+function registerPresenceRoutes(app) {
+  app.post('/api/auth/heartbeat', async (req, res) => {
+    try {
+      req.authUser.lastActiveAt = new Date();
+      req.authUser.isOnline = true;
+      await req.authUser.save();
+      res.sendStatus(204);
+    } catch (error) {
+      console.error('Error al actualizar la actividad del usuario:', error);
+      res.status(500).json({ message: 'No se pudo actualizar la actividad del usuario.' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    try {
+      req.authUser.isOnline = false;
+      await req.authUser.save();
+      res.sendStatus(204);
+    } catch (error) {
+      console.error('Error al cerrar la sesión del usuario:', error);
+      res.status(500).json({ message: 'No se pudo actualizar el estado del usuario.' });
+    }
+  });
+}
+
+module.exports = { createAccessToken, createAuthMiddleware, registerPresenceRoutes, requireAdmin };

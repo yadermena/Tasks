@@ -30,6 +30,8 @@ interface User {
   canSetCompleted?: boolean;
   canRestoreTask?: boolean;
   createdAt: string;
+  lastActiveAt?: string | null;
+  isOnline?: boolean;
 }
 
 interface Empresa {
@@ -108,6 +110,8 @@ interface NavigationSnapshot {
   userSearchOpen: boolean;
   userQuery: string;
   userFilterStatus: 'all' | 'admin' | 'editor' | 'viewer';
+  usersPage: number;
+  usersPageSize: number;
   filterStatus: 'all' | Task['status'] | 'eliminadas';
   selectedTaskUserId: string | 'all';
   taskQuery: string;
@@ -331,19 +335,44 @@ export class App implements OnDestroy {
     });
   });
 
-  protected readonly filteredEditors = computed(() => this.filteredUsers().filter(u => u.role === 'editor'));
-  protected readonly filteredViewers = computed(() => this.filteredUsers().filter(u => u.role === 'viewer'));
-  protected readonly usersForNameDropdown = computed(() => this.userFilterStatus() === 'admin' ? this.filteredAdminUsers() : this.filteredUsers());
+  protected readonly dashboardUsers = computed(() => this.userFilterStatus() === 'admin' ? this.filteredAdminUsers() : this.filteredUsers());
+  protected readonly usersForNameDropdown = computed(() => this.dashboardUsers());
+  protected readonly usersPageCount = computed(() => Math.max(1, Math.ceil(this.dashboardUsers().length / this.usersPageSize())));
+  protected readonly currentUsersPage = computed(() => Math.min(this.usersPage(), this.usersPageCount()));
+  protected readonly paginatedUsers = computed(() => {
+    const start = (this.currentUsersPage() - 1) * this.usersPageSize();
+    return this.dashboardUsers().slice(start, start + this.usersPageSize());
+  });
+  protected readonly usersPageStart = computed(() => this.dashboardUsers().length === 0
+    ? 0
+    : (this.currentUsersPage() - 1) * this.usersPageSize() + 1);
+  protected readonly usersPageEnd = computed(() => Math.min(
+    this.currentUsersPage() * this.usersPageSize(),
+    this.dashboardUsers().length
+  ));
 
-  protected readonly switchableUsers = computed(() => {
-    const realUser = this.realUser();
-    // When an admin is logged in, they can switch to any user but themselves.
-    if (realUser?.role === 'admin') {
-      return this.users().filter(user => user._id !== realUser._id);
+  protected readonly switchableUsers = computed(() => this.users());
+  protected readonly userAliases = computed(() => {
+    const usersByAlias = new Map<string, User[]>();
+    for (const user of this.users()) {
+      const alias = user.email.split('@')[0];
+      const key = alias.toLowerCase();
+      const group = usersByAlias.get(key);
+      if (group) {
+        group.push(user);
+      } else {
+        usersByAlias.set(key, [user]);
+      }
     }
-    // When not logged in, or a non-admin is logged in, the list is unfiltered.
-    // The login modal will handle authentication.
-    return this.users();
+
+    const aliases = new Map<string, string>();
+    for (const users of usersByAlias.values()) {
+      users.forEach((user, index) => {
+        const alias = user.email.split('@')[0];
+        aliases.set(user._id, users.length === 1 ? alias : `${alias}${index + 1}`);
+      });
+    }
+    return aliases;
   });
 
   protected readonly filteredEmpresas = computed(() => {
@@ -402,13 +431,17 @@ export class App implements OnDestroy {
   protected readonly editorCount = computed(() => this.users().filter(u => u.role === 'editor').length);
   protected readonly viewerCount = computed(() => this.users().filter(u => u.role === 'viewer').length);
   protected readonly userFilterStatus = signal<'all' | 'admin' | 'editor' | 'viewer'>('all');
+  protected readonly usersPage = signal(1);
+  protected readonly usersPageSize = signal(5);
   protected readonly timerTick = signal(Date.now());
+  protected readonly presenceTick = signal(Date.now());
   protected readonly calendarMonth = signal(new Date(new Date().getFullYear(), new Date().getMonth(), 1));
   protected readonly calendarEvents = signal<CalendarEvent[]>([]);
   protected readonly calendarEventTitle = signal('');
   protected readonly calendarEventDate = signal(this.toDateKey(new Date()));
   private timerIntervalId: ReturnType<typeof setInterval> | null = null;
   private notificationIntervalId: ReturnType<typeof setInterval> | null = null;
+  private presenceIntervalId: ReturnType<typeof setInterval> | null = null;
   private mobileBackGuardActive = false;
   private mobileBackGuardUrl = '';
   protected readonly notifications = signal<AppNotification[]>([]);
@@ -495,6 +528,7 @@ export class App implements OnDestroy {
         void this.restoreSession();
       }
       window.addEventListener(AUTH_EXPIRED_EVENT, this.handleAuthExpired);
+      document.addEventListener('visibilitychange', this.onPresenceVisibilityChange);
       this.loadCalendarEvents();
       document.addEventListener('click', this.captureNavigationState, true);
       document.addEventListener('click', this.onDocumentClick);
@@ -504,21 +538,27 @@ export class App implements OnDestroy {
         this.notifyExpiredTasks();
       }, 1000);
       this.notificationIntervalId = setInterval(() => void this.loadNotifications(), 30000);
+      this.presenceIntervalId = setInterval(() => void this.refreshPresence(), 30000);
     }
   }
 
   ngOnDestroy() {
     if (isPlatformBrowser(this.platformId)) {
       window.removeEventListener(AUTH_EXPIRED_EVENT, this.handleAuthExpired);
+      document.removeEventListener('visibilitychange', this.onPresenceVisibilityChange);
       document.removeEventListener('click', this.captureNavigationState, true);
       document.removeEventListener('click', this.onDocumentClick);
       window.removeEventListener('popstate', this.onMobileBack);
       if (this.timerIntervalId) clearInterval(this.timerIntervalId);
       if (this.notificationIntervalId) clearInterval(this.notificationIntervalId);
+      if (this.presenceIntervalId) clearInterval(this.presenceIntervalId);
     }
   }
 
   private readonly handleAuthExpired = () => this.logout(true);
+  private readonly onPresenceVisibilityChange = () => {
+    if (document.visibilityState === 'visible') void this.refreshPresence();
+  };
 
   private async restoreSession() {
     try {
@@ -603,6 +643,8 @@ export class App implements OnDestroy {
       userSearchOpen: this.isUserSearchOpen(),
       userQuery: this.query(),
       userFilterStatus: this.userFilterStatus(),
+      usersPage: this.usersPage(),
+      usersPageSize: this.usersPageSize(),
       filterStatus: this.currentFilterStatus(),
       selectedTaskUserId: this.selectedTaskUserId(),
       taskQuery: this.taskQuery(),
@@ -619,10 +661,27 @@ export class App implements OnDestroy {
 
   protected updateQuery(value: string) {
     this.query.set(value);
+    this.usersPage.set(1);
+  }
+
+  protected setUserFilterStatus(status: 'all' | 'admin' | 'editor' | 'viewer') {
+    this.userFilterStatus.set(status);
+    this.usersPage.set(1);
+  }
+
+  protected setUsersPage(page: number) {
+    this.usersPage.set(Math.max(1, Math.min(page, this.usersPageCount())));
+  }
+
+  protected setUsersPageSize(pageSize: number) {
+    if (![5, 10, 25].includes(pageSize)) return;
+    this.usersPageSize.set(pageSize);
+    this.usersPage.set(1);
   }
 
   protected selectUserFromList(user: User) {
     this.query.set(user.name);
+    this.usersPage.set(1);
     this.isUsersDropdownOpen.set(false);
   }
 
@@ -732,6 +791,8 @@ export class App implements OnDestroy {
     this.isUserSearchOpen.set(snapshot.userSearchOpen);
     this.query.set(snapshot.userQuery);
     this.userFilterStatus.set(snapshot.userFilterStatus);
+    this.usersPage.set(snapshot.usersPage);
+    this.usersPageSize.set(snapshot.usersPageSize);
     this.currentFilterStatus.set(snapshot.filterStatus);
     this.selectedTaskUserId.set(snapshot.selectedTaskUserId);
     this.taskQuery.set(snapshot.taskQuery);
@@ -817,9 +878,24 @@ export class App implements OnDestroy {
     return `${parts[0]} ${parts[parts.length - 1]}`;
   }
 
+  protected getUserPresenceText(user: User): string {
+    const now = this.presenceTick();
+    const lastActiveAt = user.lastActiveAt ? Date.parse(user.lastActiveAt) : Number.NaN;
+
+    if (user.isOnline !== false && Number.isFinite(lastActiveAt) && now - lastActiveAt < 90_000) {
+      return '🟢 En línea';
+    }
+    if (!Number.isFinite(lastActiveAt)) {
+      return 'Sin registro';
+    }
+    return `Última vez en la aplicación: ${new Date(lastActiveAt).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' })}`;
+  }
+
   private _performLogin(user: User) {
     this.currentUser.set(user);
     this.navigationHistory.set([]);
+    this.presenceTick.set(Date.now());
+    void this.sendPresenceHeartbeat();
     if (!this.mobileBackGuardActive && isPlatformBrowser(this.platformId)) {
       this.mobileBackGuardUrl = window.location.href;
       window.history.pushState({ taskListMobileBackGuard: true }, '', this.mobileBackGuardUrl);
@@ -844,6 +920,29 @@ export class App implements OnDestroy {
       if (response.ok) this.notifications.set(await response.json());
     } catch {
       // Notification polling must not interrupt the task dashboard.
+    }
+  }
+
+  private async refreshPresence() {
+    if (!this.currentUser() || document.visibilityState !== 'visible') return;
+
+    this.presenceTick.set(Date.now());
+    await this.sendPresenceHeartbeat();
+    if (this.currentUser()?.role === 'admin') {
+      await this.loadUsers(false);
+    }
+  }
+
+  private async sendPresenceHeartbeat() {
+    if (!this.currentUser() || document.visibilityState !== 'visible') return;
+
+    try {
+      const response = await apiFetch(`${API_BASE}/api/auth/heartbeat`, { method: 'POST' });
+      if (!response.ok) {
+        throw new Error('No se pudo actualizar el estado en línea.');
+      }
+    } catch (error) {
+      console.warn('No se pudo actualizar la presencia del usuario:', error);
     }
   }
 
@@ -908,6 +1007,7 @@ export class App implements OnDestroy {
     }
 
     // Otherwise, perform a full logout.
+    if (!force) void this.notifyPresenceLogout();
     clearAuthToken();
     this.currentUser.set(null);
     this.realUser.set(null); // Clear real user on full logout
@@ -919,9 +1019,22 @@ export class App implements OnDestroy {
     this.isSidebarOpen.set(false);
   }
 
-  protected async loadUsers() {
-    this.loading.set(true);
-    this.error.set(null);
+  private async notifyPresenceLogout() {
+    try {
+      const response = await apiFetch(`${API_BASE}/api/auth/logout`, { method: 'POST' });
+      if (!response.ok) {
+        throw new Error('No se pudo actualizar el estado del usuario.');
+      }
+    } catch (error) {
+      console.warn('No se pudo cerrar la presencia del usuario:', error);
+    }
+  }
+
+  protected async loadUsers(showLoading = true) {
+    if (showLoading) {
+      this.loading.set(true);
+      this.error.set(null);
+    }
 
     try {
       const response = await apiFetch(`${API_BASE}/api/users`, { cache: 'no-cache' });
@@ -933,7 +1046,7 @@ export class App implements OnDestroy {
     } catch (err) {
       this.error.set(String(err));
     } finally {
-      this.loading.set(false);
+      if (showLoading) this.loading.set(false);
     }
   }
 
@@ -980,6 +1093,7 @@ export class App implements OnDestroy {
       } else {
         this.users.update((current) => [savedUser, ...current]);
       }
+      this.usersPage.set(1);
 
       // After saving a user, company assignments might have changed.
       // Reload the companies to get the updated `assignedUser` info.
@@ -1169,6 +1283,7 @@ export class App implements OnDestroy {
       }
 
       this.users.update((current) => current.filter((item) => item._id !== user._id));
+      this.usersPage.set(1);
 
       // If the deleted user had companies assigned, they are now unassigned.
       // Reload the companies list to reflect this change.
@@ -1367,15 +1482,6 @@ export class App implements OnDestroy {
     }
 
     this.selectEmpresa(empresa);
-  }
-
-  protected getUserTimerSummary(userId: string): string {
-    this.timerTick();
-    const activeTimers = this.tasks().filter(task =>
-      task.userId?._id === userId && task.timerEndsAt && task.status !== 'completada' && !task.isDeleted
-    );
-    if (activeTimers.length === 0) return '';
-    return `${activeTimers.length} temporizador${activeTimers.length === 1 ? '' : 'es'} activo${activeTimers.length === 1 ? '' : 's'}`;
   }
 
   protected async loadTasks() {
@@ -1897,6 +2003,7 @@ export class App implements OnDestroy {
       setAuthToken(result.token);
       this.realUser.set(loggedInUser);
       this._performLogin(loggedInUser);
+      void this.loadUsers();
       this.closeLoginModal();
     } catch (err) {
       // Display the error in the modal, removing the "Error: " prefix.

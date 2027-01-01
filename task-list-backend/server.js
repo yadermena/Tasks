@@ -12,7 +12,7 @@ const cors = require('cors');
 const crypto = require('crypto');
 const webpush = require('web-push');
 const nodemailer = require('nodemailer');
-const { createAccessToken, createAuthMiddleware, requireAdmin } = require('./auth');
+const { createAccessToken, createAuthMiddleware, registerPresenceRoutes, requireAdmin } = require('./auth');
 
 const app = express();
 
@@ -742,6 +742,10 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(401).json({ message: 'Usuario o clave incorrecta' });
     }
 
+    user.lastActiveAt = new Date();
+    user.isOnline = true;
+    await user.save();
+
     // Now that user is authenticated, populate and remove sensitive fields
     await user.populate({ path: 'companies', select: 'name' });
     const userObject = user.toObject();
@@ -756,6 +760,8 @@ app.post('/api/auth/login', async (req, res) => {
     res.status(500).json({ message: 'Error en el servidor durante el inicio de sesión' });
   }
 });
+
+registerPresenceRoutes(app);
 
 app.get('/api/auth/me', (req, res) => {
   res.json(req.authUser);
